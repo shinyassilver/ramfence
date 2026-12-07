@@ -90,6 +90,23 @@ class TriageAndClassifyTests(unittest.TestCase):
         self.assertEqual(res_deg["verdict"], "DEGRADING_DIMM")
         self.assertFalse(res_deg["safe_to_mask"])
 
+    def test_classify_aggregates_coalesced_adjacent_clusters(self):
+        # Two adjacent 32K windows (0x148b60000 and 0x148b68000) coalesce into one 64K cluster.
+        recs = [
+            {"phys": "0x148b60004", "lane": 4, "bits": [7], "sticky": True},
+            {"phys": "0x148b60004", "lane": 4, "bits": [7], "sticky": True},
+            {"phys": "0x148b68003", "lane": 3, "bits": [2], "sticky": True},
+        ]
+        res = classify_errors(recs, align=32 * 1024)
+        self.assertEqual(len(res["clusters"]), 1)
+        c = res["clusters"][0]
+        self.assertEqual(c["start"], "0x148b60000")
+        self.assertEqual(c["size"], 64 * 1024)
+        self.assertEqual(c["records"], 3)
+        self.assertEqual(c["unique_bytes"], 2)
+        self.assertEqual(c["lanes"], [3, 4])
+        self.assertEqual(c["bits"], [2, 7])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -228,19 +228,30 @@ def classify_errors(
         if len(channels) > 1:
             warnings.append(f"Errors span {len(channels)} memory channels ({dict(channels)}); check DIMM seating/OC too.")
 
-    cluster_summaries = [
-        {
+    cluster_summaries = []
+    for s, sz in coalesced:
+        records_n = 0
+        unique_addrs: set[int] = set()
+        c_lanes: set[int] = set()
+        c_bits: set[int] = set()
+        for win in range(s, s + sz, align):
+            c = cluster_map.get(win)
+            if c is None:
+                continue
+            records_n += c["count"]
+            unique_addrs |= c["unique_addrs"]
+            c_lanes |= c["lanes"]
+            c_bits |= c["bits"]
+        cluster_summaries.append({
             "start": hex(s),
             "size": sz,
             "human": fmt_size(sz),
             "memmap": f"memmap={fmt_size(sz)}${s:#x}",
-            "records": cluster_map[s]["count"] if s in cluster_map else 0,
-            "unique_bytes": len(cluster_map[s]["unique_addrs"]) if s in cluster_map else 0,
-            "lanes": sorted(cluster_map[s]["lanes"]) if s in cluster_map else [],
-            "bits": sorted(cluster_map[s]["bits"]) if s in cluster_map else [],
-        }
-        for s, sz in coalesced
-    ]
+            "records": records_n,
+            "unique_bytes": len(unique_addrs),
+            "lanes": sorted(c_lanes),
+            "bits": sorted(c_bits),
+        })
 
     return {
         "verdict": verdict,
