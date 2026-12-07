@@ -7,5 +7,13 @@ build/
 bin/
 ramfence-scan
 *.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.order
+*.symvers
+.*.cmd
+.tmp_versions/
 *.tmp
 *.part

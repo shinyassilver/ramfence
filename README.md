@@ -118,6 +118,10 @@ sudo mkswap /dev/ramfence_lane0 && sudo swapon -p 100 /dev/ramfence_lane0
 ## Documentation
 
 - [Technical Design, Hardware Reference & Secure Boot Matrix](docs/DESIGN.md)
+- [Single-Chip Isolation & Minimal-Loss Research Roadmap (`docs/ROADMAP.md`)](docs/ROADMAP.md) — full
+  checklist of next prototypes & experiments (compressed `ramfence_lane7`, KVM EPT/NPT 7-of-8
+  hypervisor tier, 56-bit lane-free LLVM/OS ABI, 7-in-8 CXL Type-3 FPGA cache-line repacking,
+  JEDEC `hPPR` / Chipkill / BGA rework).
 - [Optional Linux 6.17–7.0 Buddy-Exclusion Patch (`dram-gate-buddy.patch`)](src/ramfence/kernel/README.md)
 - [GitHub Actions CI Workflow Template (`docs/ci/ci.yml`)](docs/ci/ci.yml) — copy to `.github/workflows/ci.yml` to enable automated CI (including `kmod/ramfence_lane7.ko` compilation against Ubuntu 24.04 kernel headers).
 

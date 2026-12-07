@@ -72,6 +72,7 @@ static blk_status_t lane7_rw_page(struct lane7_dev *dev, u64 page_idx,
 
 	if (is_write) {
 		lane7_write_page_scalar(slot, (const uint8_t *)kaddr, bad_lane);
+		smp_mb__before_atomic();
 		set_bit(page_idx, dev->written_bm);
 		atomic64_inc(&dev->writes);
 		return BLK_STS_OK;
@@ -82,6 +83,7 @@ static blk_status_t lane7_rw_page(struct lane7_dev *dev, u64 page_idx,
 		memset(kaddr, 0, LANE7_LOGICAL_PAGE);
 		return BLK_STS_OK;
 	}
+	smp_rmb();
 
 	if (!lane7_read_page_scalar((uint8_t *)kaddr, slot, bad_lane, verify_crc)) {
 		atomic64_inc(&dev->crc_errors);
@@ -121,22 +123,23 @@ static void lane7_submit_bio(struct bio *bio)
 
 	bio_for_each_segment(bvec, bio, iter) {
 		unsigned int off = 0;
+		void *kaddr;
 
 		if (unlikely(bvec.bv_len & (LANE7_LOGICAL_PAGE - 1))) {
 			sts = BLK_STS_IOERR;
 			break;
 		}
+		kaddr = bvec_kmap_local(&bvec);
 		while (off < bvec.bv_len) {
 			u64 page_idx = sector >> 3;
-			void *kaddr = bvec_kmap_local(&bvec);
 
 			sts = lane7_rw_page(dev, page_idx, (uint8_t *)kaddr + off, is_write);
-			kunmap_local(kaddr);
 			if (unlikely(sts != BLK_STS_OK))
 				break;
 			off += LANE7_LOGICAL_PAGE;
 			sector += 8;
 		}
+		kunmap_local(kaddr);
 		if (unlikely(sts != BLK_STS_OK))
 			break;
 	}
@@ -211,14 +214,16 @@ static int __init ramfence_lane7_init(void)
 #else
 	disk = blk_alloc_disk(NUMA_NO_NODE);
 #endif
-	if (IS_ERR(disk)) {
-		err = PTR_ERR(disk);
+	if (IS_ERR_OR_NULL(disk)) {
+		err = disk ? PTR_ERR(disk) : -ENOMEM;
 		goto err_unreg;
 	}
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
 	blk_queue_logical_block_size(disk->queue, LANE7_LOGICAL_PAGE);
 	blk_queue_physical_block_size(disk->queue, LANE7_LOGICAL_PAGE);
+	blk_queue_max_discard_sectors(disk->queue, UINT_MAX);
+	disk->queue->limits.discard_granularity = LANE7_LOGICAL_PAGE;
 	blk_queue_flag_set(QUEUE_FLAG_SYNCHRONOUS, disk->queue);
 #endif
 
