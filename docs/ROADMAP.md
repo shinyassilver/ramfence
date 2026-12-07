@@ -80,11 +80,13 @@ On **AMD AM4/AM5**, you can separate the channels cleanly **purely in BIOS witho
       and `stress-ng --vm`.
 - [x] **Live sysfs telemetry:** Exported `/sys/block/ramfence_lane0/lane7/{reads,writes,crc_errors,used_pages,total_pages,bad_lane,phys_base,phys_size}`
       so `ramfence guard` / monitoring can alert immediately if a second healthy chip flips.
-- [ ] **Optional in-driver LZ4 fixed-chunk 7-of-8 slab (`compress=lz4`):** *(Next prototype)*
-      Compress 4 KiB pages via Linux's built-in `LZ4_compress_default()` / `LZ4_decompress_safe()`
-      before 7-of-8 packing into fixed 256 B physical chunks (224 healthy bytes each), keeping 100%
-      of allocator metadata (slot table + free bitmap, ~0.2% overhead) in healthy kernel RAM.
-      Targets **~150–200% effective logical capacity** from a dead-chip rank with inline CRC32C.
+- [x] **Optional in-driver LZ4 fixed-chunk 7-of-8 slab (`compress=1`, `logical_ratio_pct=150`):**
+      Implemented shared 15-class 256 KiB region slab store (`kmod/ramfence_lane7_slab.h`) with
+      100% healthy-RAM metadata, zero-page fast path, inline compressed-stream CRC32C, allocate-before-free
+      `ENOSPC` safety, and Linux `<linux/lz4.h>` integration in `kmod/ramfence_lane7.c`. Verified
+      under ASan/UBSan (`csrc/ramfence_lane7_lz4_test.c`: self-contained `mini_lz4`, varpack `1..4102`,
+      8 lanes × 5 modes, 100k churn/`ENOSPC`, 4-thread stress; **2.61× effective capacity / 261.3% of
+      bad rank**, `3.72 µs` read / `7.53 µs` write single-core) and `W=1` kbuild on Linux **6.8** & **7.0**.
 - [ ] **Real-hardware runtime soak & DKMS packaging:** Run `fio --verify=crc32c --rw=randrw` and
       `stress-ng --vm` on real AMD hardware with `selftest_corrupt_lane=1`, and verify DKMS install
       across Ubuntu 24.04 (6.8/HWE), Debian 12/13, and Fedora.

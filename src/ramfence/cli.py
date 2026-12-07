@@ -146,6 +146,9 @@ def main(argv: list[str] | None = None) -> int:
     p_l7.add_argument("--phys-base", required=True, help="Hex physical base of memmap-reserved rank (e.g. 0x100000000)")
     p_l7.add_argument("--phys-size", required=True, help="Size of reserved rank (e.g. 8G, 16G, 0x400000000)")
     p_l7.add_argument("--bad-lane", type=int, required=True, choices=range(8), help="Dead DDR4 byte lane 0..7 (e.g. 4 = Chip D4)")
+    p_l7.add_argument("--compress", action="store_true", help="Enable LZ4 15-class slab compression (default: raw 87.4%%)")
+    p_l7.add_argument("--logical-ratio-pct", type=int, default=150,
+                      help="Advertised logical swap %% of phys-size when --compress is set (50..400, default: 150)")
 
     # 10. status
     sub.add_parser("status", help="Show saved fences, detected bootloader, /proc/iomem coverage (requires root) & dmesg")
@@ -182,12 +185,28 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "lane7":
         p_base = int(a.phys_base, 16)
         p_size = parse_size(a.phys_size)
-        slot_bytes = 4688  # 586 * 8 B -> 4096 B payload + 4 B CRC32C + 2 B magic
-        if p_size < slot_bytes:
-            print(f"ERROR: --phys-size ({p_size} B) must be at least one {slot_bytes}-byte slot",
-                  file=sys.stderr, flush=True)
-            return 2
-        usable_pages = p_size // slot_bytes
+        if a.compress:
+            if a.logical_ratio_pct < 50 or a.logical_ratio_pct > 400:
+                print(f"ERROR: --logical-ratio-pct ({a.logical_ratio_pct}) must be in 50..400",
+                      file=sys.stderr, flush=True)
+                return 2
+            min_region = 262144  # 256 KiB slab region
+            if p_size < min_region:
+                print(f"ERROR: --phys-size ({p_size} B) must be at least one {min_region}-byte slab region for --compress",
+                      file=sys.stderr, flush=True)
+                return 2
+            usable_pages = ((p_size // 4096) * a.logical_ratio_pct) // 100
+            insmod_extra = f" compress=1 logical_ratio_pct={a.logical_ratio_pct}"
+            modprobe_cmd = "sudo modprobe libcrc32c lz4_compress 2>/dev/null || true"
+        else:
+            slot_bytes = 4688  # 586 * 8 B -> 4096 B payload + 4 B CRC32C + 2 B magic
+            if p_size < slot_bytes:
+                print(f"ERROR: --phys-size ({p_size} B) must be at least one {slot_bytes}-byte slot",
+                      file=sys.stderr, flush=True)
+                return 2
+            usable_pages = p_size // slot_bytes
+            insmod_extra = ""
+            modprobe_cmd = "sudo modprobe libcrc32c lz4_compress 2>/dev/null || true"
         usable_bytes = usable_pages * 4096
         print(json.dumps({
             "phys_base": hex(p_base),
@@ -195,6 +214,8 @@ def main(argv: list[str] | None = None) -> int:
             "phys_size_human": fmt_size(p_size),
             "bad_lane": a.bad_lane,
             "isolated_chip": f"D{a.bad_lane}",
+            "compress": a.compress,
+            "logical_ratio_pct": a.logical_ratio_pct if a.compress else None,
             "usable_4k_pages": usable_pages,
             "usable_mib": round(usable_bytes / (1 << 20), 2),
             "efficiency_pct": round(100.0 * usable_bytes / p_size, 3),
@@ -207,10 +228,11 @@ def main(argv: list[str] | None = None) -> int:
             "commands": [
                 f"sudo ramfence apply --add {p_base:#x}:{fmt_size(p_size)} --align 2M --memtest 4",
                 "make -C kmod",
-                f"sudo insmod kmod/ramfence_lane7.ko phys_base={p_base:#x} phys_size={p_size:#x} bad_lane={a.bad_lane} verify_crc=1",
+                modprobe_cmd,
+                f"sudo insmod kmod/ramfence_lane7.ko phys_base={p_base:#x} phys_size={p_size:#x} bad_lane={a.bad_lane} verify_crc=1{insmod_extra}",
                 "sudo mkswap /dev/ramfence_lane0 && sudo swapon -p 100 /dev/ramfence_lane0",
             ],
-            "sysfs_stats": "/sys/block/ramfence_lane0/lane7/{reads,writes,crc_errors,used_pages,total_pages}",
+            "sysfs_stats": "/sys/block/ramfence_lane0/lane7/{reads,writes,crc_errors,used_pages,total_pages,zero_pages,compressed_pages,raw_pages,phys_used_bytes,pool_full_errors}",
             "kvm_vm_tiering": (
                 "For Linux or Windows VMs under QEMU/KVM (without -mem-prealloc/mlock), enabling /dev/ramfence_lane0 "
                 "as high-priority host swap gives automatic in-kernel MGLRU + EPT/NPT cold-page tiering."

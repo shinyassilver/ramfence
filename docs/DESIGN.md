@@ -62,18 +62,25 @@ When a single x8 DRAM chip (`bad_lane` ∈ `{0..7}`) is dead across a `memmap=`-
   mode, `ramfence_lane7_core.h` uses Linux's hardware-accelerated `crc32c()` (`<linux/crc32c.h>`,
   integer-only `crc32q` on x86-64 with zero FPU save/restore overhead) plus an RFC 3720 init check;
   in userspace it supports scalar and AVX2 `vpshufb` at **~2.7–3.5 GiB/s per core**.
+- **Optional LZ4 15-class compressed slab (`compress=1`, `kmod/ramfence_lane7_slab.h`):**
+  Compresses 4 KiB pages with Linux's `<linux/lz4.h>` (`LZ4_compress_default` / `LZ4_decompress_safe`)
+  into 15 fine-grained physical size classes (`256 B .. 4,688 B`) inside recyclable 256 KiB regions,
+  with a zero-byte fast path for all-zero pages, inline CRC32C verified on the compressed stream
+  before decompression, allocate-before-free `ENOSPC` protection, and 100% healthy-RAM metadata
+  (`~0.24%` overhead). Defaults to `logical_ratio_pct=150` (tunable `50..400`), recovering **~150–260%**
+  effective capacity from a dead-chip rank.
 - **Fault injection & live telemetry:** Passing `selftest_corrupt_lane=1` overwrites `bad_lane`
   with varying garbage on every write for live `fio`/`stress-ng` verification. Live counters are
-  exported under `/sys/block/ramfence_lane0/lane7/{reads,writes,crc_errors,used_pages,total_pages,bad_lane,phys_base,phys_size}`.
+  exported under `/sys/block/ramfence_lane0/lane7/{reads,writes,crc_errors,used_pages,total_pages,bad_lane,phys_base,phys_size,compress,zero_pages,compressed_pages,raw_pages,phys_used_bytes,pool_full_errors}`.
 - **No-case-open AMD BIOS prerequisite & KVM VM tiering:** Because dual-channel interleaving stripes
   256-byte chunks across both channels, AMD AM4/AM5 users should disable `Memory Interleaving` (and
   `Chipselect Interleaving` for dual-rank DIMMs) under `AMD CBS → UMC Common Options → DDR Memory
   Features` so the failing channel/rank forms one contiguous `memmap=` range. Once `/dev/ramfence_lane0`
   is active as high-priority swap (`swapon -p 100`), both bare-metal apps and QEMU/KVM guests
   (Linux or Windows, via Linux MGLRU + KVM EPT/NPT `mmu_notifier`) tier cold pages transparently
-  through it at ~1.5–4 µs via `BLK_FEAT_SYNCHRONOUS`.
-- **Instant startup:** A tiny `written_bm` bitmap in healthy kernel RAM tracks initialized slots
-  (avoiding a multi-second wipe on `insmod` and supporting `REQ_OP_DISCARD`).
+  through it at ~1.5–4 µs (raw) or ~3–8 µs (LZ4) via `BLK_FEAT_SYNCHRONOUS`.
+- **Instant startup:** A tiny `written_bm` bitmap (or healthy-RAM slab page table) tracks initialized
+  slots (avoiding a multi-second wipe on `insmod` and supporting `REQ_OP_DISCARD`).
 
 ### 2.2 Multi-Threaded Stress Patterns (`csrc/ramfence_scan.c` v0.2)
 

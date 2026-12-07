@@ -110,12 +110,13 @@ then reclaim 87.37% (~13.98 GiB) of the reserved range as high-priority RAM-back
 gives KVM Linux/Windows VMs automatic in-kernel EPT/NPT cold-page tiering):
 
 ```bash
-ramfence lane7 --phys-base 0x100000000 --phys-size 16G --bad-lane 4
+# Raw 87.37% mode (or add `--compress` / `compress=1 logical_ratio_pct=150` for ~150-260% effective capacity):
+ramfence lane7 --phys-base 0x100000000 --phys-size 16G --bad-lane 4 --compress
 make -C kmod
-sudo modprobe libcrc32c 2>/dev/null || true   # needed on kernels < 6.15 when using raw insmod
-sudo insmod kmod/ramfence_lane7.ko phys_base=0x100000000 phys_size=0x400000000 bad_lane=4 verify_crc=1
+sudo modprobe libcrc32c lz4_compress 2>/dev/null || true   # needed when using raw insmod
+sudo insmod kmod/ramfence_lane7.ko phys_base=0x100000000 phys_size=0x400000000 bad_lane=4 compress=1 logical_ratio_pct=150 verify_crc=1
 sudo mkswap /dev/ramfence_lane0 && sudo swapon -p 100 /dev/ramfence_lane0
-# Inspect live counters (reads, writes, crc_errors, used_pages):
+# Inspect live counters (reads, writes, crc_errors, used_pages, zero_pages, compressed_pages, phys_used_bytes):
 grep . /sys/block/ramfence_lane0/lane7/*
 ```
 

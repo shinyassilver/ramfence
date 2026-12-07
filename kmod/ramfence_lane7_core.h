@@ -224,6 +224,101 @@ static inline bool lane7_read_page_scalar(uint8_t *dst4k, const uint8_t *phys_sl
     return lane7_crc32c(dst4k, LANE7_LOGICAL_PAGE) == stored_crc;
 }
 
+static inline bool lane7_is_zero_page(const uint8_t *src4k)
+{
+    uint64_t acc = 0;
+    size_t i;
+
+    for (i = 0; i < LANE7_LOGICAL_PAGE; i += 8U) {
+        uint64_t w;
+        memcpy(&w, src4k + i, 8U);
+        acc |= w;
+    }
+    return acc == 0ULL;
+}
+
+static inline size_t lane7_phys_bytes_for_healthy(size_t healthy_bytes)
+{
+    return ((healthy_bytes + 6U) / 7U) * 8U;
+}
+
+/*
+ * Pack `nbytes` healthy bytes from `src` into `((nbytes + 6) / 7) * 8` physical bytes
+ * at 8-byte-aligned `phys_dst`, skipping `bad_lane` in every 8-byte physical word.
+ */
+static inline void lane7_pack_bytes_scalar(uint8_t *phys_dst, const uint8_t *src,
+                                           size_t nbytes, unsigned int bad_lane)
+{
+    uint64_t low_mask = lane7_low_mask(bad_lane);
+    uint64_t *dst64 = (uint64_t *)phys_dst;
+    size_t full_words = nbytes / 7U;
+    size_t rem = nbytes % 7U;
+    size_t fast_words = (nbytes >= 8U) ? ((nbytes - 1U) / 7U) : 0U;
+    size_t w;
+
+    if (fast_words > full_words)
+        fast_words = full_words;
+
+    for (w = 0; w < fast_words; w++) {
+        uint64_t h;
+        memcpy(&h, src + w * 7U, 8U);
+        h &= 0x00FFFFFFFFFFFFFFULL;
+        dst64[w] = lane7_pack_word(h, low_mask);
+    }
+    for (; w < full_words; w++) {
+        uint64_t h = 0;
+        memcpy(&h, src + w * 7U, 7U);
+        dst64[w] = lane7_pack_word(h, low_mask);
+    }
+    if (rem > 0U) {
+        uint64_t h = 0;
+        memcpy(&h, src + full_words * 7U, rem);
+        dst64[full_words] = lane7_pack_word(h, low_mask);
+    }
+}
+
+/*
+ * Unpack `nbytes` healthy bytes into `dst` from `((nbytes + 6) / 7) * 8` physical bytes
+ * at 8-byte-aligned `phys_src`, completely discarding `bad_lane`.
+ */
+static inline void lane7_unpack_bytes_scalar(uint8_t *dst, const uint8_t *phys_src,
+                                             size_t nbytes, unsigned int bad_lane)
+{
+    uint64_t low_mask = lane7_low_mask(bad_lane);
+    const uint64_t *src64 = (const uint64_t *)phys_src;
+    size_t full_words = nbytes / 7U;
+    size_t rem = nbytes % 7U;
+    size_t fast_words = (nbytes >= 8U) ? ((nbytes - 1U) / 7U) : 0U;
+    size_t w;
+
+    if (fast_words > full_words)
+        fast_words = full_words;
+
+    for (w = 0; w < fast_words; w++) {
+        uint64_t h = lane7_unpack_word(src64[w], low_mask);
+        memcpy(dst + w * 7U, &h, 8U);
+    }
+    for (; w < full_words; w++) {
+        uint64_t h = lane7_unpack_word(src64[w], low_mask);
+        memcpy(dst + w * 7U, &h, 7U);
+    }
+    if (rem > 0U) {
+        uint64_t h = lane7_unpack_word(src64[full_words], low_mask);
+        memcpy(dst + full_words * 7U, &h, rem);
+    }
+}
+
+static inline void lane7_corrupt_bad_lane_bytes(uint8_t *phys_buf, size_t phys_len,
+                                                unsigned int bad_lane, uint8_t seed)
+{
+    unsigned int lane = bad_lane & 7U;
+    size_t nwords = phys_len / 8U;
+    size_t w;
+
+    for (w = 0; w < nwords; w++)
+        phys_buf[w * 8U + lane] = (uint8_t)(0xA5U ^ seed ^ (uint8_t)w);
+}
+
 #if !defined(__KERNEL__) && defined(__AVX2__)
 #include <immintrin.h>
 

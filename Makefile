@@ -7,16 +7,19 @@ PREFIX ?= /usr/local
 ARCH := $(shell uname -m)
 LANE7_FLAGS := $(if $(filter x86_64,$(ARCH)),-msse4.2 -mavx2,)
 
-BIN_SCAN  := bin/ramfence-scan
-BIN_LANE7 := bin/ramfence-lane7-test
+BIN_SCAN      := bin/ramfence-scan
+BIN_LANE7     := bin/ramfence-lane7-test
+BIN_LANE7_LZ4 := bin/ramfence-lane7-lz4-test
 
-.PHONY: all scanner lane7-test test bench-lane7 clean install uninstall
+.PHONY: all scanner lane7-test lane7-lz4-test test bench-lane7 bench-lane7-lz4 clean install uninstall
 
-all: scanner lane7-test
+all: scanner lane7-test lane7-lz4-test
 
 scanner: $(BIN_SCAN)
 
 lane7-test: $(BIN_LANE7)
+
+lane7-lz4-test: $(BIN_LANE7_LZ4)
 
 $(BIN_SCAN): csrc/ramfence_scan.c
 	@mkdir -p $(dir $@)
@@ -26,13 +29,21 @@ $(BIN_LANE7): csrc/ramfence_lane7_test.c kmod/ramfence_lane7_core.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(LANE7_FLAGS) $< -o $@
 
-test: $(BIN_SCAN) $(BIN_LANE7)
+$(BIN_LANE7_LZ4): csrc/ramfence_lane7_lz4_test.c csrc/mini_lz4.h kmod/ramfence_lane7_core.h kmod/ramfence_lane7_slab.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LANE7_FLAGS) $< -o $@ $(LDFLAGS)
+
+test: $(BIN_SCAN) $(BIN_LANE7) $(BIN_LANE7_LZ4)
 	./$(BIN_SCAN) --self-test
 	./$(BIN_LANE7)
+	./$(BIN_LANE7_LZ4)
 	PYTHONPATH=src $(PYTHON) -W error -m unittest discover -s tests -p 'test_*.py' -v
 
 bench-lane7: $(BIN_LANE7)
 	./$(BIN_LANE7) --bench
+
+bench-lane7-lz4: $(BIN_LANE7_LZ4)
+	./$(BIN_LANE7_LZ4) --bench
 
 install: $(BIN_SCAN)
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/ramfence

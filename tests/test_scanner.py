@@ -38,12 +38,19 @@ class ScannerAndCliTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
             self.assertIn("ALL PASS", r.stdout)
 
+        lane7_lz4_bin = Path(__file__).resolve().parents[1] / "bin" / "ramfence-lane7-lz4-test"
+        if lane7_lz4_bin.is_file():
+            r2 = subprocess.run([str(lane7_lz4_bin)], capture_output=True, text=True, check=False)
+            self.assertEqual(r2.returncode, 0, msg=r2.stdout + r2.stderr)
+            self.assertIn("ALL PASS", r2.stdout)
+
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = cli.main(["lane7", "--phys-base", "0x100000000", "--phys-size", "16G", "--bad-lane", "4"])
         self.assertEqual(rc, 0)
         plan = json.loads(buf.getvalue())
         self.assertEqual(plan["isolated_chip"], "D4")
+        self.assertFalse(plan["compress"])
         self.assertEqual(plan["usable_4k_pages"], (16 << 30) // 4688)
         self.assertAlmostEqual(plan["efficiency_pct"], 87.372, places=2)
         self.assertIn("memmap=16G$0x100000000", plan["boot_memmap"])
@@ -52,11 +59,25 @@ class ScannerAndCliTests(unittest.TestCase):
         self.assertIn("/sys/block/ramfence_lane0/lane7/", plan["sysfs_stats"])
         self.assertIn("KVM", plan["kvm_vm_tiering"])
 
-        # Reject phys-size smaller than one 4688-byte physical slot
+        # Compressed LZ4 15-class slab planner mode (default 150% -> 24 GiB on 16 GiB bad rank)
+        buf_c = io.StringIO()
+        with contextlib.redirect_stdout(buf_c):
+            rc_c = cli.main(["lane7", "--phys-base", "0x100000000", "--phys-size", "16G", "--bad-lane", "4", "--compress"])
+        self.assertEqual(rc_c, 0)
+        plan_c = json.loads(buf_c.getvalue())
+        self.assertTrue(plan_c["compress"])
+        self.assertEqual(plan_c["logical_ratio_pct"], 150)
+        self.assertAlmostEqual(plan_c["efficiency_pct"], 150.0, places=2)
+        self.assertTrue(any("compress=1 logical_ratio_pct=150" in c for c in plan_c["commands"]))
+
+        # Reject phys-size smaller than one 4688-byte physical slot or invalid ratio
         err_buf = io.StringIO()
         with contextlib.redirect_stderr(err_buf):
             rc_small = cli.main(["lane7", "--phys-base", "0x100000000", "--phys-size", "4K", "--bad-lane", "4"])
         self.assertEqual(rc_small, 2)
+        with contextlib.redirect_stderr(err_buf):
+            rc_ratio = cli.main(["lane7", "--phys-base", "0x100000000", "--phys-size", "16G", "--bad-lane", "4", "--compress", "--logical-ratio-pct", "999"])
+        self.assertEqual(rc_ratio, 2)
 
     def test_python_zerocopy_clean_and_random_ref_flip_isolation(self):
         recs, ref_errs = scanner.scan_python_zerocopy(
