@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build C11 zero-copy scanner & run unit tests
+        run: make test
+      - name: Verify Makefile DESTDIR install & CLI smoke
+        run: |
+          make install DESTDIR=/tmp/stage PREFIX=/usr/local
+          /tmp/stage/usr/local/bin/ramfence --version
+          /tmp/stage/usr/local/bin/ramfence --help
+      - name: Verify PEP 621 pip install
+        run: |
+          python3 -m pip install --upgrade pip setuptools wheel
+          python3 -m pip install --no-build-isolation --no-deps .
+          ramfence --version
+          ramfence --help

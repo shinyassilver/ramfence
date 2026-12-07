@@ -1,0 +1,271 @@
+From: ramfence contributors
+Subject: [PATCH] mm/memblock: add boot-time dram_gate= rank/address-predicate buddy filter
+
+Adds a zero-runtime-overhead boot parameter for excluding a fine-grained
+interleaved DRAM rank (e.g. a physical DRAM chip's rank under Zen 3
+Chipselect Interleaving) from the buddy allocator without exhausting the
+x86 e820 table or memblock.reserved array:
+
+  dram_gate=mask=<hex>,val=<hex>[,intlv=<bit>,hole=<hex>,min=<hex>]
+
+Semantics (matching Linux drivers/ras/amd/atl/ DF3 + UMC CS decode):
+  For each candidate free page frame `pfn` with `pa = pfn << PAGE_SHIFT`:
+  1. If `pa < min` (default 0x4000000 = 64 MiB), keep the page ungated
+     so low DMA / early boot memory remains available.
+  2. If `hole != 0 && pa >= hole`, remove the legacy PCI MMIO hole:
+       unholed = pa - (0x100000000ULL - hole)
+     else
+       unholed = pa
+  3. If `intlv > 0` (e.g. intlv=8 for Zen 3 256-byte channel interleave),
+     collapse the channel interleave bit to obtain the channel-local
+     normalized address:
+       norm = ((unholed >> (intlv + 1)) << intlv) | (unholed & ((1ULL << intlv) - 1))
+     else
+       norm = unholed
+  4. Exclude the page from the buddy allocator iff `(norm & mask) == val`.
+
+Implementation:
+  - Runs ONLY during boot-time handoff from memblock to the buddy allocator
+    (__free_memory_core in mm/memblock.c and deferred_free_pages in mm/mm_init.c).
+  - Adds ZERO instructions to alloc_pages / free_pages / page faults at runtime.
+  - Explicitly marks every gated page PG_reserved via dram_gate_reserve_pfn()
+    on the early path (skipping deferred pages until deferred_free_pages()
+    initialises and marks them PG_reserved), and excludes gated pages from
+    zone->managed_pages and totalram_pages.
+  - Contiguous ungated runs on the early path are freed in the largest
+    naturally-aligned order.
+
+Coverage limitations (NOT a full hardware rank quarantine):
+  Because dram_gate= filters the memblock-to-buddy handoff rather than e820:
+  - Early memblock_alloc*() allocations made before memblock_free_all() can
+    still sit on the gated rank (the struct page vmemmap array, early page
+    tables, percpu areas, kernel image, and initrd).
+  - Pages released later via memblock_free_late() / free_reserved_area()
+    (such as freed initrd and free_initmem) enter the buddy allocator ungated.
+  For true 100% rank quarantine including early kernel/vmemmap structures,
+  disable BIOS Chipselect Interleaving and use stock memmap= (which removes
+  the rank from e820 before memblock allocates).
+
+---
+diff -ruN a/include/linux/memblock.h b/include/linux/memblock.h
+--- a/include/linux/memblock.h
++++ b/include/linux/memblock.h
+@@ -610,6 +610,16 @@
+ static inline void memtest_report_meminfo(struct seq_file *m) { }
+ #endif
+ 
++#ifdef CONFIG_X86_64
++bool __init dram_gate_active(void);
++bool __init dram_gate_pfn(unsigned long pfn);
++void __init dram_gate_reserve_pfn(unsigned long pfn);
++#else
++static inline bool dram_gate_active(void) { return false; }
++static inline bool dram_gate_pfn(unsigned long pfn) { return false; }
++static inline void dram_gate_reserve_pfn(unsigned long pfn) { }
++#endif
++
+ #ifdef CONFIG_KEXEC_HANDOVER
+ void memblock_set_kho_noprsrv_only(void);
+ void memblock_clear_kho_noprsrv_only(void);
+diff -ruN a/mm/memblock.c b/mm/memblock.c
+--- a/mm/memblock.c
++++ b/mm/memblock.c
+@@ -2326,6 +2326,130 @@
+ 	}
+ }
+ 
++#ifdef CONFIG_X86_64
++static struct {
++	bool enabled;
++	u64 mask;
++	u64 val;
++	u64 hole_base;
++	u64 min_addr;
++	unsigned int intlv_bit;
++	unsigned long gated_pages;
++} dram_gate_cfg __initdata = {
++	.min_addr = 64ULL << 20,
++};
++
++static int __init parse_dram_gate(char *str)
++{
++	char *tok, *eq;
++	u64 v;
++	bool have_mask = false, have_val = false;
++
++	if (!str || !*str)
++		return -EINVAL;
++
++	while ((tok = strsep(&str, ",")) != NULL) {
++		if (!*tok)
++			continue;
++		eq = strchr(tok, '=');
++		if (!eq)
++			return -EINVAL;
++		*eq++ = '\0';
++		if (kstrtou64(eq, 0, &v))
++			return -EINVAL;
++		if (!strcmp(tok, "mask")) {
++			dram_gate_cfg.mask = v;
++			have_mask = true;
++		} else if (!strcmp(tok, "val")) {
++			dram_gate_cfg.val = v;
++			have_val = true;
++		} else if (!strcmp(tok, "intlv")) {
++			if (v >= 32)
++				return -EINVAL;
++			dram_gate_cfg.intlv_bit = (unsigned int)v;
++		} else if (!strcmp(tok, "hole")) {
++			dram_gate_cfg.hole_base = v;
++		} else if (!strcmp(tok, "min")) {
++			dram_gate_cfg.min_addr = v;
++		} else {
++			return -EINVAL;
++		}
++	}
++
++	if (!have_mask || !have_val || !dram_gate_cfg.mask)
++		return -EINVAL;
++	/* Mask must be constant across every 4 KiB page (norm bit >= 11 when intlv < 12). */
++	if (dram_gate_cfg.intlv_bit && dram_gate_cfg.intlv_bit < PAGE_SHIFT) {
++		if (dram_gate_cfg.mask & ((1ULL << (PAGE_SHIFT - 1)) - 1))
++			return -EINVAL;
++	} else if (dram_gate_cfg.mask & (PAGE_SIZE - 1)) {
++		return -EINVAL;
++	}
++
++	dram_gate_cfg.enabled = true;
++	pr_info("dram_gate: enabled mask=%#llx val=%#llx intlv=%u hole=%#llx min=%#llx\n",
++		dram_gate_cfg.mask, dram_gate_cfg.val, dram_gate_cfg.intlv_bit,
++		dram_gate_cfg.hole_base, dram_gate_cfg.min_addr);
++	return 0;
++}
++early_param("dram_gate", parse_dram_gate);
++
++bool __init dram_gate_active(void)
++{
++	return dram_gate_cfg.enabled;
++}
++
++bool __init dram_gate_pfn(unsigned long pfn)
++{
++	u64 pa, unholed, norm;
++	unsigned int ib;
++
++	if (likely(!dram_gate_cfg.enabled))
++		return false;
++
++	pa = (u64)pfn << PAGE_SHIFT;
++	if (pa < dram_gate_cfg.min_addr)
++		return false;
++
++	unholed = pa;
++	if (dram_gate_cfg.hole_base && pa >= dram_gate_cfg.hole_base)
++		unholed -= (BIT_ULL(32) - dram_gate_cfg.hole_base);
++
++	ib = dram_gate_cfg.intlv_bit;
++	if (ib) {
++		u64 low_mask = (1ULL << ib) - 1;
++		norm = ((unholed >> (ib + 1)) << ib) | (unholed & low_mask);
++	} else {
++		norm = unholed;
++	}
++
++	return (norm & dram_gate_cfg.mask) == dram_gate_cfg.val;
++}
++
++static unsigned long __init __free_pages_memory_gated(unsigned long start, unsigned long end)
++{
++	unsigned long freed = 0, pfn = start;
++
++	while (pfn < end) {
++		unsigned long run_start;
++
++		while (pfn < end && dram_gate_pfn(pfn)) {
++			dram_gate_reserve_pfn(pfn);
++			dram_gate_cfg.gated_pages++;
++			pfn++;
++		}
++		run_start = pfn;
++		while (pfn < end && !dram_gate_pfn(pfn))
++			pfn++;
++		if (run_start < pfn) {
++			__free_pages_memory(run_start, pfn);
++			freed += pfn - run_start;
++		}
++	}
++	return freed;
++}
++#endif /* CONFIG_X86_64 */
++
+ static unsigned long __init __free_memory_core(phys_addr_t start,
+ 				 phys_addr_t end)
+ {
+@@ -2338,6 +2462,10 @@
+ 	if (start_pfn >= end_pfn)
+ 		return 0;
+ 
++#ifdef CONFIG_X86_64
++	if (unlikely(dram_gate_active()))
++		return __free_pages_memory_gated(start_pfn, end_pfn);
++#endif
+ 	__free_pages_memory(start_pfn, end_pfn);
+ 
+ 	return end_pfn - start_pfn;
+@@ -2468,6 +2596,12 @@
+ 	memblock_clear_kho_noprsrv_only();
+ 	pages = free_low_memory_core_early();
+ 	totalram_pages_add(pages);
++#ifdef CONFIG_X86_64
++	if (dram_gate_active())
++		pr_info("dram_gate: excluded %lu pages (%lu MiB) from buddy allocator\n",
++			dram_gate_cfg.gated_pages,
++			(dram_gate_cfg.gated_pages << PAGE_SHIFT) >> 20);
++#endif
+ }
+ 
+ /* Keep a table to reserve named memory */
+diff -ruN a/mm/mm_init.c b/mm/mm_init.c
+--- a/mm/mm_init.c
++++ b/mm/mm_init.c
+@@ -2003,6 +2003,20 @@
+ 
+ 	page = pfn_to_page(pfn);
+ 
++	if (unlikely(dram_gate_active())) {
++		unsigned long cur = pfn, end = pfn + nr_pages;
++
++		accept_memory(PFN_PHYS(pfn), nr_pages * PAGE_SIZE);
++		while (cur < end) {
++			if (dram_gate_pfn(cur))
++				__SetPageReserved(pfn_to_page(cur));
++			else
++				__free_pages_core(pfn_to_page(cur), 0, MEMINIT_EARLY);
++			cur++;
++		}
++		return;
++	}
++
+ 	/* Free a large naturally-aligned chunk if possible */
+ 	if (nr_pages == MAX_ORDER_NR_PAGES && IS_MAX_ORDER_ALIGNED(pfn)) {
+ 		__free_pages_core(page, MAX_PAGE_ORDER, MEMINIT_EARLY);
+@@ -2481,6 +2495,19 @@
+ 	__free_pages_core(page, order, MEMINIT_EARLY);
+ }
+ 
++#ifdef CONFIG_X86_64
++void __init dram_gate_reserve_pfn(unsigned long pfn)
++{
++	if (IS_ENABLED(CONFIG_DEFERRED_STRUCT_PAGE_INIT)) {
++		int nid = early_pfn_to_nid(pfn);
++
++		if (!early_page_initialised(pfn, nid))
++			return;
++	}
++	__SetPageReserved(pfn_to_page(pfn));
++}
++#endif
++
+ DEFINE_STATIC_KEY_MAYBE(CONFIG_INIT_ON_ALLOC_DEFAULT_ON, init_on_alloc);
+ EXPORT_SYMBOL(init_on_alloc);
+ 
