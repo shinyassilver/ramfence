@@ -199,12 +199,22 @@ def main(argv: list[str] | None = None) -> int:
             "usable_mib": round(usable_bytes / (1 << 20), 2),
             "efficiency_pct": round(100.0 * usable_bytes / p_size, 3),
             "boot_memmap": f"memmap={fmt_size(p_size)}${p_base:#x}",
+            "bios_prerequisites": [
+                "No case opening needed on AMD AM4/AM5: in BIOS go to AMD CBS -> UMC Common Options -> DDR Memory Features.",
+                "Set Memory Interleaving = Disabled (separates Channel A healthy RAM from Channel B bad RAM into contiguous ranges).",
+                "For dual-rank sticks, also set Chipselect Interleaving = Disabled so only the failing rank needs memmap=.",
+            ],
             "commands": [
                 f"sudo ramfence apply --add {p_base:#x}:{fmt_size(p_size)} --align 2M --memtest 4",
                 "make -C kmod",
                 f"sudo insmod kmod/ramfence_lane7.ko phys_base={p_base:#x} phys_size={p_size:#x} bad_lane={a.bad_lane} verify_crc=1",
                 "sudo mkswap /dev/ramfence_lane0 && sudo swapon -p 100 /dev/ramfence_lane0",
             ],
+            "sysfs_stats": "/sys/block/ramfence_lane0/lane7/{reads,writes,crc_errors,used_pages,total_pages}",
+            "kvm_vm_tiering": (
+                "For Linux or Windows VMs under QEMU/KVM (without -mem-prealloc/mlock), enabling /dev/ramfence_lane0 "
+                "as high-priority host swap gives automatic in-kernel MGLRU + EPT/NPT cold-page tiering."
+            ),
         }, indent=2), flush=True)
         return 0
 

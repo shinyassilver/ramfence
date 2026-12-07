@@ -48,6 +48,9 @@ class ScannerAndCliTests(unittest.TestCase):
         self.assertAlmostEqual(plan["efficiency_pct"], 87.372, places=2)
         self.assertIn("memmap=16G$0x100000000", plan["boot_memmap"])
         self.assertTrue(any("bad_lane=4" in c for c in plan["commands"]))
+        self.assertTrue(any("Memory Interleaving" in b for b in plan["bios_prerequisites"]))
+        self.assertIn("/sys/block/ramfence_lane0/lane7/", plan["sysfs_stats"])
+        self.assertIn("KVM", plan["kvm_vm_tiering"])
 
         # Reject phys-size smaller than one 4688-byte physical slot
         err_buf = io.StringIO()

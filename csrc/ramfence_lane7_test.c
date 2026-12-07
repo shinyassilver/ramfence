@@ -81,7 +81,10 @@ int main(int argc, char **argv)
     bool have_avx2 = false;
 #endif
 
-    /* 1. Exhaustive torture across ALL 8 byte lanes (0..7) and 4 destructive chip failure modes */
+    assert(lane7_crc32c_sw((const uint8_t *)LANE7_CRC32C_CHECK_STR, 9) == LANE7_CRC32C_CHECK_VAL);
+    assert(lane7_crc32c((const uint8_t *)LANE7_CRC32C_CHECK_STR, 9) == LANE7_CRC32C_CHECK_VAL);
+
+    /* 1. Exhaustive torture across ALL 8 byte lanes (0..7) and 5 destructive chip failure modes */
     for (unsigned int lane = 0; lane < 8; lane++) {
         memset(phys_scalar, 0xCC, phys_bytes);
         memset(phys_avx2, 0xCC, phys_bytes);
@@ -100,9 +103,14 @@ int main(int argc, char **argv)
 #endif
         }
 
-        /* Completely destroy byte `lane` across ALL 300,032 physical bytes in 4 distinct patterns! */
-        for (int mode = 0; mode < 4; mode++) {
-            destroy_bad_lane(phys_scalar, phys_bytes, lane, mode);
+        /* Completely destroy byte `lane` across ALL 300,032 physical bytes in 5 distinct patterns! */
+        for (int mode = 0; mode < 5; mode++) {
+            if (mode < 4) {
+                destroy_bad_lane(phys_scalar, phys_bytes, lane, mode);
+            } else {
+                for (size_t p = 0; p < test_pages; p++)
+                    lane7_corrupt_bad_lane_slot(phys_scalar + p * LANE7_PHYS_SLOT, lane, (uint8_t)p);
+            }
             for (size_t p = 0; p < test_pages; p++) {
                 memset(readback, 0, LANE7_LOGICAL_PAGE);
                 bool ok = lane7_read_page_scalar(readback, phys_scalar + p * LANE7_PHYS_SLOT, lane, true);
@@ -138,7 +146,7 @@ int main(int argc, char **argv)
         }
     }
 
-    printf("ramfence-lane7 torture: ALL PASS (all 8 lanes x 4 dead-chip destruction modes + 56 healthy-lane CRC32C checks, avx2=%s)\n",
+    printf("ramfence-lane7 torture: ALL PASS (RFC 3720 CRC32C + all 8 lanes x 5 dead-chip destruction modes + 56 healthy-lane CRC32C checks, avx2=%s)\n",
            have_avx2 ? "yes" : "no");
 
     /* 3. Optional real throughput benchmark (64 MiB logical payload = 16,384 pages) */

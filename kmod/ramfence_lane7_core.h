@@ -24,6 +24,7 @@
 #ifdef __KERNEL__
 #include <linux/types.h>
 #include <linux/string.h>
+#include <linux/version.h>
 #else
 #include <stdbool.h>
 #include <stddef.h>
@@ -31,13 +32,15 @@
 #include <string.h>
 #endif
 
-#define LANE7_LOGICAL_PAGE   4096U
-#define LANE7_HEALTHY_BYTES  4102U  /* 4096 payload + 4 CRC32C + 2 magic = 586 * 7 */
-#define LANE7_PHYS_WORDS     586U
-#define LANE7_PHYS_SLOT      4688U  /* 586 * 8 bytes (exact multiple of 16) */
-#define LANE7_MAGIC          0xA55AU
+#define LANE7_LOGICAL_PAGE      4096U
+#define LANE7_HEALTHY_BYTES     4102U  /* 4096 payload + 4 CRC32C + 2 magic = 586 * 7 */
+#define LANE7_PHYS_WORDS        586U
+#define LANE7_PHYS_SLOT         4688U  /* 586 * 8 bytes (exact multiple of 16) */
+#define LANE7_MAGIC             0xA55AU
+#define LANE7_CRC32C_CHECK_STR  "123456789"
+#define LANE7_CRC32C_CHECK_VAL  0xE3069283U
 
-/* Portable Castagnoli CRC32C (0x82F63B78) — works in both kernel and userspace. */
+/* Portable Castagnoli CRC32C (0x82F63B78) — fallback when hardware/kernel CRC32C is absent. */
 static inline uint32_t lane7_crc32c_sw(const uint8_t *buf, size_t len)
 {
     uint32_t crc = 0xFFFFFFFFU;
@@ -53,7 +56,21 @@ static inline uint32_t lane7_crc32c_sw(const uint8_t *buf, size_t len)
     return ~crc;
 }
 
-#if !defined(__KERNEL__) && defined(__SSE4_2__) && defined(__x86_64__)
+#ifdef __KERNEL__
+#if IS_ENABLED(CONFIG_LIBCRC32C) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+#include <linux/crc32c.h>
+/* Uses Linux's hardware-accelerated CRC32C (integer-only crc32q on x86-64, no FPU state). */
+static inline uint32_t lane7_crc32c(const uint8_t *buf, size_t len)
+{
+    return crc32c(0xFFFFFFFFU, buf, (unsigned int)len) ^ 0xFFFFFFFFU;
+}
+#else
+static inline uint32_t lane7_crc32c(const uint8_t *buf, size_t len)
+{
+    return lane7_crc32c_sw(buf, len);
+}
+#endif
+#elif defined(__SSE4_2__) && defined(__x86_64__)
 #include <nmmintrin.h>
 static inline uint32_t lane7_crc32c(const uint8_t *buf, size_t len)
 {
@@ -75,6 +92,20 @@ static inline uint32_t lane7_crc32c(const uint8_t *buf, size_t len)
     return lane7_crc32c_sw(buf, len);
 }
 #endif
+
+/*
+ * Fault-injection helper: overwrite every byte in `bad_lane` across one 4,688-byte
+ * physical slot with varying garbage to prove zero bad-chip leakage under load.
+ */
+static inline void lane7_corrupt_bad_lane_slot(uint8_t *phys_slot, unsigned int bad_lane,
+                                               uint8_t seed)
+{
+    unsigned int lane = bad_lane & 7U;
+    size_t w;
+
+    for (w = 0; w < LANE7_PHYS_WORDS; w++)
+        phys_slot[w * 8U + lane] = (uint8_t)(0xA5U ^ seed ^ (uint8_t)w);
+}
 
 static inline uint64_t lane7_low_mask(unsigned int bad_lane)
 {

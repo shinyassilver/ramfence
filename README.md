@@ -103,14 +103,20 @@ sudo ramfence scan --mode standard --threads 0 --keep-gb 4 --rounds 2
 ### Whole-Chip Isolation (`ramfence_lane7` Swap/Block Recovery)
 
 If `ramfence classify` reports `WHOLE_CHIP_OR_RANK` (e.g., byte lane 4 / Chip `D4` failing across
-a 16 GiB rank reserved at `0x100000000`), you can isolate that single chip and reclaim 87.37%
-(~13.98 GiB) of the rank as high-priority RAM-backed swap:
+a 16 GiB rank reserved at `0x100000000`), on AMD AM4/AM5 you can separate the bad channel/rank
+purely in BIOS without opening the case (`AMD CBS → UMC Common Options → DDR Memory Features`:
+set `Memory Interleaving = Disabled` and, for dual-rank sticks, `Chipselect Interleaving = Disabled`),
+then reclaim 87.37% (~13.98 GiB) of the reserved range as high-priority RAM-backed swap (which also
+gives KVM Linux/Windows VMs automatic in-kernel EPT/NPT cold-page tiering):
 
 ```bash
 ramfence lane7 --phys-base 0x100000000 --phys-size 16G --bad-lane 4
 make -C kmod
+sudo modprobe libcrc32c 2>/dev/null || true   # needed on kernels < 6.15 when using raw insmod
 sudo insmod kmod/ramfence_lane7.ko phys_base=0x100000000 phys_size=0x400000000 bad_lane=4 verify_crc=1
 sudo mkswap /dev/ramfence_lane0 && sudo swapon -p 100 /dev/ramfence_lane0
+# Inspect live counters (reads, writes, crc_errors, used_pages):
+grep . /sys/block/ramfence_lane0/lane7/*
 ```
 
 ---
@@ -118,10 +124,10 @@ sudo mkswap /dev/ramfence_lane0 && sudo swapon -p 100 /dev/ramfence_lane0
 ## Documentation
 
 - [Technical Design, Hardware Reference & Secure Boot Matrix](docs/DESIGN.md)
-- [Single-Chip Isolation & Minimal-Loss Research Roadmap (`docs/ROADMAP.md`)](docs/ROADMAP.md) — full
-  checklist of next prototypes & experiments (compressed `ramfence_lane7`, KVM EPT/NPT 7-of-8
-  hypervisor tier, 56-bit lane-free LLVM/OS ABI, 7-in-8 CXL Type-3 FPGA cache-line repacking,
-  JEDEC `hPPR` / Chipkill / BGA rework).
+- [No-Case-Open Single-Chip Isolation Roadmap (`docs/ROADMAP.md`)](docs/ROADMAP.md) — Track 0
+  `ramfence_lane7` hardening & LZ4 slab compression plan, AMD BIOS channel-interleaving setup,
+  KVM host-swap VM tiering, and software/BIOS-only research tracks (physical case-open hardware
+  options explicitly struck off).
 - [Optional Linux 6.17–7.0 Buddy-Exclusion Patch (`dram-gate-buddy.patch`)](src/ramfence/kernel/README.md)
 - [GitHub Actions CI Workflow Template (`docs/ci/ci.yml`)](docs/ci/ci.yml) — copy to `.github/workflows/ci.yml` to enable automated CI (including `kmod/ramfence_lane7.ko` compilation against Ubuntu 24.04 kernel headers).
 

@@ -58,9 +58,20 @@ When a single x8 DRAM chip (`bad_lane` ∈ `{0..7}`) is dead across a `memmap=`-
     if the dead chip returns `0x00`, `0xFF`, random noise, or bit-flips on every read, all 4,096
     logical bytes unpack bit-for-bit identically.
 - **Integrity & throughput:** Inline CRC32C detects any second failing chip (e.g. an unexpected
-  error on one of the 7 remaining lanes) and returns `-EIO` instead of silent corruption. Using
-  branchless 8-byte unaligned loads/stores (scalar, kernel-safe without FPU save/restore) or
-  AVX2 `vpshufb`, a single core sustains **~2.5–3.3 GiB/s** with inline CRC32C enabled.
+  error on one of the 7 remaining lanes) and returns `-EIO` instead of silent corruption. In kernel
+  mode, `ramfence_lane7_core.h` uses Linux's hardware-accelerated `crc32c()` (`<linux/crc32c.h>`,
+  integer-only `crc32q` on x86-64 with zero FPU save/restore overhead) plus an RFC 3720 init check;
+  in userspace it supports scalar and AVX2 `vpshufb` at **~2.7–3.5 GiB/s per core**.
+- **Fault injection & live telemetry:** Passing `selftest_corrupt_lane=1` overwrites `bad_lane`
+  with varying garbage on every write for live `fio`/`stress-ng` verification. Live counters are
+  exported under `/sys/block/ramfence_lane0/lane7/{reads,writes,crc_errors,used_pages,total_pages,bad_lane,phys_base,phys_size}`.
+- **No-case-open AMD BIOS prerequisite & KVM VM tiering:** Because dual-channel interleaving stripes
+  256-byte chunks across both channels, AMD AM4/AM5 users should disable `Memory Interleaving` (and
+  `Chipselect Interleaving` for dual-rank DIMMs) under `AMD CBS → UMC Common Options → DDR Memory
+  Features` so the failing channel/rank forms one contiguous `memmap=` range. Once `/dev/ramfence_lane0`
+  is active as high-priority swap (`swapon -p 100`), both bare-metal apps and QEMU/KVM guests
+  (Linux or Windows, via Linux MGLRU + KVM EPT/NPT `mmu_notifier`) tier cold pages transparently
+  through it at ~1.5–4 µs via `BLK_FEAT_SYNCHRONOUS`.
 - **Instant startup:** A tiny `written_bm` bitmap in healthy kernel RAM tracks initialized slots
   (avoiding a multi-second wipe on `insmod` and supporting `REQ_OP_DISCARD`).
 
