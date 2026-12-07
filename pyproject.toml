@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ramfence"
-version = "0.1.0"
+version = "0.2.0"
 description = "Diagnose, attribute, classify, and safely fence bad DDR4/DDR5 RAM on Linux"
 readme = "README.md"
 license = {text = "MIT"}

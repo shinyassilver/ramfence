@@ -15,23 +15,34 @@ DIMMs.
 - **Crash-log triage (`ramfence triage`):** Parses `dmesg` / kernel logs for single-bit canonical
   pointer-flip segfaults (e.g., `segfault at 8000000008` → `NULL | bit 39` → DDR4 byte lane 4 /
   Chip `D4`), `early_memtest` ranges, and MCE/EDAC physical addresses.
-- **Zero-copy, cache-bypassing C11 scanner (`ramfence scan`):** Locks chunks with `mlock()`,
-  computes every expected 64-bit word strictly in CPU registers (SplitMix64 — **zero** unlocked
-  copy/reference buffers), streams writes with `MOVNTI` and flushes cache lines with `CLFLUSH` so
-  reads exercise physical DRAM, translates faults to physical addresses via `/proc/self/pagemap`,
-  and re-reads on multiple CPUs to separate sticky cell damage from transient IMC glitches.
+- **Zero-copy, cache-bypassing multi-threaded C11 scanner (`ramfence scan`):** Locks chunks with
+  `mlock()`, computes every expected 64-bit word strictly in CPU registers (SplitMix64 — **zero**
+  unlocked copy/reference buffers), streams writes with `MOVNTI` and flushes cache lines with
+  `CLFLUSH` so reads exercise physical DRAM, translates faults to physical addresses via
+  `/proc/self/pagemap`, and re-reads on multiple CPUs to separate sticky cell damage from transient
+  IMC glitches. Supports `--threads N` (`0` = all online CPUs) and three stress profiles via
+  `--mode`:
+  - `quick`: `00`, `ff`, `55`, `aa`, `random`
+  - `standard` (default): `quick` + Walking 1s/0s + 6-phase **March C-**
+  - `stress`: `standard` + **Modulo-20** + **Double-Sided Rowhammer** (`CLFLUSH` + `MFENCE`)
   Includes a zero-copy Python fallback if the C binary is not built.
 - **Fault classifier & safety rails (`ramfence classify`):**
   - `LOCALIZED_ROW_DAMAGE` → safe to mask (default 32 KB row-aligned windows, or `--align 2M` to
     avoid splitting 2 MB kernel direct-map / THP hugepages).
   - `IMC_OR_OC_INSTABILITY` (low sticky ratio / multi-lane transient flips) → **refuses to mask**
     by default and advises checking XMP/DOCP, VSOC, undervolts, or cooling.
-  - `WHOLE_CHIP_OR_RANK` (scattered faults on one byte lane) → advises rank quarantine or DIMM
-    replacement.
+  - `WHOLE_CHIP_OR_RANK` (scattered faults on one byte lane) → advises rank quarantine, DIMM
+    replacement, or recovering 87.37% of the quarantined rank via `ramfence_lane7`.
   - `DEGRADING_DIMM` (new clusters appearing across boots/scans in `/var/lib/ramfence/history.jsonl`)
     → warns to replace the stick instead of masking indefinitely.
   - Built-in **empirical XOR channel-hash solver** (e.g. discovers `b8 ^ b14 == 0` directly from
     observed error addresses even under Secure Boot Lockdown).
+- **7/8th-lane single-chip isolation driver (`kmod/ramfence_lane7.c`, `ramfence lane7`):** When a
+  single x8 DRAM chip (`D0..D7`) fails across an entire rank, reserve that rank with `memmap=` and
+  reclaim **87.37%** of its capacity as a high-speed, zero-bad-chip-contact Linux block/swap device
+  (`/dev/ramfence_lane0`). Every 4 KiB logical page is packed into `586 × 8 B = 4,688 B` of physical
+  DRAM skipping `bad_lane` completely (`586 × 7 = 4,102` healthy bytes = `4,096 B` payload +
+  `4 B` CRC32C + `2 B` magic), sustaining **~2.6–3.3 GiB/s per core** with inline CRC32C verification.
 - **Platform topology attribution (`ramfence topology`):** Combines SMBIOS Type 17 (`dmidecode`)
   DIMM slot inventory with hardware IMC register decoders for **AMD Zen 1–5 (DF2/DF3/DF4)** (with
   SMN concurrency guard against `ryzen_smu`) and **Intel 6th–14th Gen client DDR4 (`MCHBAR`)**,
@@ -53,9 +64,10 @@ DIMMs.
 ### Build & Install
 
 ```bash
-git clone <your-repo-url> ramfence
+git clone https://github.com/shinyassilver/ramfence.git
 cd ramfence
-make test            # builds C11 scanner (bin/ramfence-scan) + runs full test suite
+make test            # builds C11 scanner + lane7 torture binary + runs full test suite
+make bench-lane7     # benchmarks scalar & AVX2 7/8th-lane packing throughput
 sudo make install    # installs /usr/local/bin/ramfence-scan and `ramfence` CLI
 ```
 
@@ -65,8 +77,8 @@ sudo make install    # installs /usr/local/bin/ramfence-scan and `ramfence` CLI
 # 1. Triage existing kernel logs for single-bit pointer-flip segfaults / early_memtest / MCEs:
 sudo ramfence triage
 
-# 2. Scan RAM (zero-copy C11 MOVNTI+CLFLUSH, leaving 4 GB free, streaming JSONL as it goes):
-sudo ramfence scan --keep-gb 4 --rounds 2 --rapid-cycles 2 --out /var/lib/ramfence/scan.jsonl
+# 2. Scan RAM (zero-copy C11 MOVNTI+CLFLUSH, all CPUs, streaming JSONL as it goes):
+sudo ramfence scan --mode stress --threads 0 --keep-gb 4 --rounds 2 --out /var/lib/ramfence/scan.jsonl
 
 # 3. Classify findings and check whether masking is safe:
 sudo ramfence classify /var/lib/ramfence/scan.jsonl
@@ -85,7 +97,20 @@ sudo ramfence install-guard --strict --before-service my-workload.service
 # 7. Reboot, confirm every page is Reserved in /proc/iomem, and re-scan to verify 0 errors:
 sudo reboot
 sudo ramfence status
-sudo ramfence scan --keep-gb 4 --rounds 2 --rapid-cycles 4
+sudo ramfence scan --mode standard --threads 0 --keep-gb 4 --rounds 2
+```
+
+### Whole-Chip Isolation (`ramfence_lane7` Swap/Block Recovery)
+
+If `ramfence classify` reports `WHOLE_CHIP_OR_RANK` (e.g., byte lane 4 / Chip `D4` failing across
+a 16 GiB rank reserved at `0x100000000`), you can isolate that single chip and reclaim 87.37%
+(~13.98 GiB) of the rank as high-priority RAM-backed swap:
+
+```bash
+ramfence lane7 --phys-base 0x100000000 --phys-size 16G --bad-lane 4
+make -C kmod
+sudo insmod kmod/ramfence_lane7.ko phys_base=0x100000000 phys_size=0x400000000 bad_lane=4 verify_crc=1
+sudo mkswap /dev/ramfence_lane0 && sudo swapon -p 100 /dev/ramfence_lane0
 ```
 
 ---
@@ -94,6 +119,7 @@ sudo ramfence scan --keep-gb 4 --rounds 2 --rapid-cycles 4
 
 - [Technical Design, Hardware Reference & Secure Boot Matrix](docs/DESIGN.md)
 - [Optional Linux 6.17–7.0 Buddy-Exclusion Patch (`dram-gate-buddy.patch`)](src/ramfence/kernel/README.md)
+- [GitHub Actions CI Workflow Template (`docs/ci/ci.yml`)](docs/ci/ci.yml) — copy to `.github/workflows/ci.yml` to enable automated CI (including `kmod/ramfence_lane7.ko` compilation against Ubuntu 24.04 kernel headers).
 
 ## Safety Note
 

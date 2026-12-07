@@ -66,6 +66,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2. scan
     p_sc = sub.add_parser("scan", help="Zero-copy physical RAM scan (C11 MOVNTI/CLFLUSH or Python fallback)")
+    p_sc.add_argument("--mode", default="standard", choices=["quick", "standard", "stress"],
+                      help="Pattern suite: quick, standard (+walk1/0, march-c), stress (+mod20, rowhammer)")
+    p_sc.add_argument("--threads", type=int, default=1, help="Worker threads for C scanner (0 = all online CPUs)")
     p_sc.add_argument("--gb", type=float, default=0.0, help="GB to lock & scan (0 = all but --keep-gb)")
     p_sc.add_argument("--keep-gb", type=float, default=4.0, help="GB to leave free for OS")
     p_sc.add_argument("--rounds", type=int, default=1)
@@ -138,7 +141,13 @@ def main(argv: list[str] | None = None) -> int:
     p_ins.add_argument("--strict", action="store_true")
     p_ins.add_argument("--dry-run", action="store_true")
 
-    # 9. status
+    # 9. lane7 (7/8th-lane single-chip isolation swap/block device planner)
+    p_l7 = sub.add_parser("lane7", help="Plan 7/8th-lane single-chip DRAM swap/block recovery (kmod/ramfence_lane7.c)")
+    p_l7.add_argument("--phys-base", required=True, help="Hex physical base of memmap-reserved rank (e.g. 0x100000000)")
+    p_l7.add_argument("--phys-size", required=True, help="Size of reserved rank (e.g. 8G, 16G, 0x400000000)")
+    p_l7.add_argument("--bad-lane", type=int, required=True, choices=range(8), help="Dead DDR4 byte lane 0..7 (e.g. 4 = Chip D4)")
+
+    # 10. status
     sub.add_parser("status", help="Show saved fences, detected bootloader, /proc/iomem coverage (requires root) & dmesg")
 
     a = ap.parse_args(argv)
@@ -155,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
             rc, recs = run_native_scanner(
                 native, gb=a.gb, keep_gb=a.keep_gb, rounds=a.rounds,
                 rapid_cycles=a.rapid_cycles, hold_s=a.hold,
+                mode=a.mode, threads=a.threads,
                 use_flush=not a.no_flush, out_path=a.out,
             )
         else:
@@ -168,6 +178,35 @@ def main(argv: list[str] | None = None) -> int:
             cls = classify_errors(recs)
             append_history({"kind": "scan", "clusters": [c["start"] for c in cls["clusters"]]})
         return rc
+
+    if a.cmd == "lane7":
+        p_base = int(a.phys_base, 16)
+        p_size = parse_size(a.phys_size)
+        slot_bytes = 4688  # 586 * 8 B -> 4096 B payload + 4 B CRC32C + 2 B magic
+        if p_size < slot_bytes:
+            print(f"ERROR: --phys-size ({p_size} B) must be at least one {slot_bytes}-byte slot",
+                  file=sys.stderr, flush=True)
+            return 2
+        usable_pages = p_size // slot_bytes
+        usable_bytes = usable_pages * 4096
+        print(json.dumps({
+            "phys_base": hex(p_base),
+            "phys_size": hex(p_size),
+            "phys_size_human": fmt_size(p_size),
+            "bad_lane": a.bad_lane,
+            "isolated_chip": f"D{a.bad_lane}",
+            "usable_4k_pages": usable_pages,
+            "usable_mib": round(usable_bytes / (1 << 20), 2),
+            "efficiency_pct": round(100.0 * usable_bytes / p_size, 3),
+            "boot_memmap": f"memmap={fmt_size(p_size)}${p_base:#x}",
+            "commands": [
+                f"sudo ramfence apply --add {p_base:#x}:{fmt_size(p_size)} --align 2M --memtest 4",
+                "make -C kmod",
+                f"sudo insmod kmod/ramfence_lane7.ko phys_base={p_base:#x} phys_size={p_size:#x} bad_lane={a.bad_lane} verify_crc=1",
+                "sudo mkswap /dev/ramfence_lane0 && sudo swapon -p 100 /dev/ramfence_lane0",
+            ],
+        }, indent=2), flush=True)
+        return 0
 
     if a.cmd == "classify":
         recs = _load_jsonl(a.errors_jsonl)

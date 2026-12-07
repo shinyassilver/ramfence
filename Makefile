@@ -1,30 +1,45 @@
 CC ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE
+LDFLAGS ?= -pthread
 PYTHON ?= python3
 PREFIX ?= /usr/local
 
-BIN := bin/ramfence-scan
+ARCH := $(shell uname -m)
+LANE7_FLAGS := $(if $(filter x86_64,$(ARCH)),-msse4.2 -mavx2,)
 
-.PHONY: all scanner test clean install uninstall
+BIN_SCAN  := bin/ramfence-scan
+BIN_LANE7 := bin/ramfence-lane7-test
 
-all: scanner
+.PHONY: all scanner lane7-test test bench-lane7 clean install uninstall
 
-scanner: $(BIN)
+all: scanner lane7-test
 
-$(BIN): csrc/ramfence_scan.c
+scanner: $(BIN_SCAN)
+
+lane7-test: $(BIN_LANE7)
+
+$(BIN_SCAN): csrc/ramfence_scan.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $< -o $@
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
-test: $(BIN)
-	./$(BIN) --self-test
+$(BIN_LANE7): csrc/ramfence_lane7_test.c kmod/ramfence_lane7_core.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LANE7_FLAGS) $< -o $@
+
+test: $(BIN_SCAN) $(BIN_LANE7)
+	./$(BIN_SCAN) --self-test
+	./$(BIN_LANE7)
 	PYTHONPATH=src $(PYTHON) -W error -m unittest discover -s tests -p 'test_*.py' -v
 
-install: $(BIN)
+bench-lane7: $(BIN_LANE7)
+	./$(BIN_LANE7) --bench
+
+install: $(BIN_SCAN)
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/lib/ramfence
-	install -m 755 $(BIN) $(DESTDIR)$(PREFIX)/bin/ramfence-scan
+	install -m 755 $(BIN_SCAN) $(DESTDIR)$(PREFIX)/bin/ramfence-scan
 	rm -rf $(DESTDIR)$(PREFIX)/lib/ramfence/ramfence
 	cp -R src/ramfence $(DESTDIR)$(PREFIX)/lib/ramfence/ramfence
-	printf '#!/bin/sh\nPYTHONPATH="%s/lib/ramfence:$${PYTHONPATH:-}" exec %s -m ramfence "$$@"\n' \
+	printf '#!/bin/sh\n_SELF_DIR="$$(CDPATH= cd -- "$$(dirname -- "$$0")" && pwd)"\nPYTHONPATH="$${_SELF_DIR}/../lib/ramfence:%s/lib/ramfence:$${PYTHONPATH:-}" exec %s -m ramfence "$$@"\n' \
 		"$(PREFIX)" "$(PYTHON)" > $(DESTDIR)$(PREFIX)/bin/ramfence
 	chmod 755 $(DESTDIR)$(PREFIX)/bin/ramfence
 

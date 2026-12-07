@@ -25,10 +25,35 @@ class ScannerAndCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_p = Path(td) / "scan.jsonl"
             rc, recs = scanner.run_native_scanner(
-                binary, chunks=2, chunk_mb=2, rounds=1, rapid_cycles=1, out_path=out_p,
+                binary, chunks=2, chunk_mb=2, rounds=1, rapid_cycles=1,
+                mode="stress", threads=2, out_path=out_p,
             )
             self.assertEqual(rc, 0)
             self.assertEqual(recs, [])
+
+    def test_lane7_torture_binary_and_cli_planner(self):
+        lane7_bin = Path(__file__).resolve().parents[1] / "bin" / "ramfence-lane7-test"
+        if lane7_bin.is_file():
+            r = subprocess.run([str(lane7_bin)], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
+            self.assertIn("ALL PASS", r.stdout)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main(["lane7", "--phys-base", "0x100000000", "--phys-size", "16G", "--bad-lane", "4"])
+        self.assertEqual(rc, 0)
+        plan = json.loads(buf.getvalue())
+        self.assertEqual(plan["isolated_chip"], "D4")
+        self.assertEqual(plan["usable_4k_pages"], (16 << 30) // 4688)
+        self.assertAlmostEqual(plan["efficiency_pct"], 87.372, places=2)
+        self.assertIn("memmap=16G$0x100000000", plan["boot_memmap"])
+        self.assertTrue(any("bad_lane=4" in c for c in plan["commands"]))
+
+        # Reject phys-size smaller than one 4688-byte physical slot
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc_small = cli.main(["lane7", "--phys-base", "0x100000000", "--phys-size", "4K", "--bad-lane", "4"])
+        self.assertEqual(rc_small, 2)
 
     def test_python_zerocopy_clean_and_random_ref_flip_isolation(self):
         recs, ref_errs = scanner.scan_python_zerocopy(

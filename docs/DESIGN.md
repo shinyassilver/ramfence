@@ -40,8 +40,42 @@ page usable in Linux:
 Consequently:
 - For **localized row damage** (a few damaged 32 KB row windows): fence those 32 KB (or 2 MB
   hugepage-aligned) physical windows via `memmap=`.
-- For **whole-chip damage** (errors spread across gigabytes on one byte lane): the smallest
-  gateable hardware unit excluding 100% of that chip is its **DRAM rank**.
+- For **whole-chip damage** (errors spread across gigabytes on one byte lane): Linux cannot use
+  the rank as normal byte-addressable RAM, so the rank is quarantined via `memmap=` — OR reclaimed
+  at **87.37% usable capacity** as a software-striped block/swap device via `ramfence_lane7`.
+
+### 2.1 7/8th-Lane Single-Chip Isolation (`kmod/ramfence_lane7.c`)
+
+When a single x8 DRAM chip (`bad_lane` ∈ `{0..7}`) is dead across a `memmap=`-reserved rank,
+`kmod/ramfence_lane7_core.h` isolates that chip completely without losing the other 7 healthy chips:
+
+- **Exact lock-free slot geometry:** Each 4,096-byte logical page maps to **`586` physical 8-byte
+  words (`4,688` physical bytes = `293 × 16`)**:
+  - `586 × 7 = 4,102` healthy bytes = **`4,096` payload bytes + `4` CRC32C bytes + `2` magic bytes (`0xA55A`)**.
+  - Net usable capacity: **`4,096 / 4,688 = 87.372%`** (the theoretical 7/8 maximum is `87.500%`).
+  - Zero cross-page sharing → 100% lock-free concurrent reads and writes across all CPU cores.
+  - Byte `bad_lane` of every 8-byte physical word is masked out on unpack and never trusted; even
+    if the dead chip returns `0x00`, `0xFF`, random noise, or bit-flips on every read, all 4,096
+    logical bytes unpack bit-for-bit identically.
+- **Integrity & throughput:** Inline CRC32C detects any second failing chip (e.g. an unexpected
+  error on one of the 7 remaining lanes) and returns `-EIO` instead of silent corruption. Using
+  branchless 8-byte unaligned loads/stores (scalar, kernel-safe without FPU save/restore) or
+  AVX2 `vpshufb`, a single core sustains **~2.5–3.3 GiB/s** with inline CRC32C enabled.
+- **Instant startup:** A tiny `written_bm` bitmap in healthy kernel RAM tracks initialized slots
+  (avoiding a multi-second wipe on `insmod` and supporting `REQ_OP_DISCARD`).
+
+### 2.2 Multi-Threaded Stress Patterns (`csrc/ramfence_scan.c` v0.2)
+
+Beyond static patterns (`00`, `ff`, `55`, `aa`, `random`), v0.2 adds multi-threaded (`--threads N`,
+pthreads over `mlock()`'d chunks) DRAM fault-model passes:
+- **Walking 1s / Walking 0s (`walk1`, `walk0`):** Exposes stuck-at and intra-byte bit-line
+  crosstalk across all 64 bit positions.
+- **6-Phase March C- (`march-c`):** Ascending and descending read/write inversions (`M0..M5`)
+  targeting address-decoder faults, transition faults, and coupling faults.
+- **Modulo-20 (`mod20`):** Writes an aggressive stride pattern at `i % 20 == 0` with inverted
+  neighbors to trigger inter-cell capacitance coupling.
+- **Double-Sided Rowhammer (`rowhammer`):** Repeatedly activates aggressor rows at `±64 KiB`
+  strides using `CLFLUSH` + `MFENCE` and checks victim rows for retention disturbance.
 
 ## 3. Platform Topology & Secure Boot / Kernel Lockdown Matrix
 

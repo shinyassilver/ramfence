@@ -40,12 +40,16 @@ def run_native_scanner(
     rounds: int = 1,
     rapid_cycles: int = 1,
     hold_s: float = 0.0,
+    mode: str = "standard",
+    threads: int = 1,
     use_flush: bool = True,
     out_path: Path | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Run native C11 scanner streaming stdout live; returns (returncode, parsed_error_records)."""
     cmd = [
         str(binary),
+        "--mode", mode,
+        "--threads", str(threads),
         "--gb", str(gb),
         "--keep-gb", str(keep_gb),
         "--chunk-mb", str(chunk_mb),
